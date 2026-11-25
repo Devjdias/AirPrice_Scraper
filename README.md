@@ -8,26 +8,30 @@ The project was developed to support academic analyses of airfare variation, esp
 
 - **Graphical interface:** GUI implemented with `tkinter`, `ttk`, `scrolledtext`, and `tkcalendar`, supporting manual collection, scheduling, file history, credential settings, and a visual execution log.
 - **LATAM collection:** browser automation with `Selenium WebDriver` and Chrome.
-- **Headless execution:** option to run the browser without displaying a window during automated collection.
+- **Minimized execution:** **Minimize/off-screen Chrome** starts a regular Chrome window minimized and positioned off-screen; it does not use Chrome's headless mode.
 - **Scheduler:** automatic cycles over selected routes, configurable advance-purchase windows, interval, and jitter.
 - **Academic collection:** `coleta_tcc.py` runs all registered routes for the 7-, 15-, 30-, and 90-day windows.
 - **Local export:** generation of `.xlsx` files in `DADOS_BRUTOS/`.
 - **Google Sheets:** optional upload through `gspread` and a Service Account.
 - **Execution evidence:** optional screenshots and compressed raw HTML stored in `LOGS/`.
-- **Browser configuration:** clean-profile mode without cookies, incognito mode, configurable user agent, humanized waits, and optional proxy support.
+- **Browser configuration:** fresh temporary profiles, optional Incognito mode, the installed Chrome's native user agent, humanized waits, and optional proxy support. The user-agent labels are retained as collection metadata.
 
 ## 🧩 Requirements
 
 - Python 3.10 or later.
 - Google Chrome installed.
+- A graphical desktop session, including when minimized execution is selected.
 - Internet access.
 - Optional: a Google Cloud Service Account for Google Sheets integration.
 
 ## 🚀 Installation
 
-Access the anonymous repository at [AirPrice](https://anonymous.4open.science/r/AirPrice-8FB3) and download the project using **Download Repository (ZIP)** at the top of the page.
+Clone the [repository](https://github.com/Devjdias/AirPrice_Scraper), or use an extracted copy of the project:
 
-After downloading, extract the ZIP archive.
+```bash
+git clone https://github.com/Devjdias/AirPrice_Scraper.git
+cd AirPrice_Scraper
+```
 
 On Windows, open a terminal in the project directory and run:
 
@@ -45,24 +49,6 @@ source .venv/bin/activate
 pip install -r config/requirements.txt
 ```
 
-## 📦 Official Source and Supplementary Package
-
-The GitHub repository referenced by the accompanying paper should be treated as the public project source. It should contain the source code, documentation, license, installation instructions, `config/config.example.ini`, and public supplementary materials maintained under `data/`.
-
-To generate a clean supplementary ZIP from the project root, run:
-
-```powershell
-.\scripts\build_submission_zip.ps1
-```
-
-The file will be created at:
-
-```text
-dist/airprice-software.zip
-```
-
-The package is assembled from a whitelist and includes source code, documentation, public supplementary materials from `data/`, instructions, the license, dependencies, and the public example configuration. It excludes `config/config.ini`, credentials, `DADOS_BRUTOS/`, `LOGS/`, Python caches, virtual environments, uncurated local artifacts, screenshots generated under `LOGS/`, and HTML dumps.
-
 ## ▶️ Running AirPrice
 
 ### Graphical Interface
@@ -79,13 +65,33 @@ The GUI supports manual collection, scheduler configuration, credential settings
 python src\coleta_tcc.py
 ```
 
-This script runs all routes registered in `AVAILABLE_ROUTES` for the `[7, 15, 30, 90]` advance-purchase windows, in headless mode, with one repetition per route and no-data recording enabled.
+This script runs all routes registered in `AVAILABLE_ROUTES` for the `[7, 15, 30, 90]` advance-purchase windows, with one repetition per route and no-data recording enabled. It sets `headless=True`, which currently minimizes and moves the Chrome window off-screen.
+
+## 📑 Paper Materials (ACDSA 2027)
+
+- [May 2026 dataset](data/flight_data_may2026.xlsx): 7,745 recorded queries, including 6,758 with price. See [data/README.md](data/README.md).
+- [November 2026 validation records](validation/README.md): 16 queries and 22 attempts in the reported analysis. The attempt file contains 24 rows, including two initial interrupted attempts outside that analysis.
+- `scripts/fig4_profile_hour.py`: Figure 4, price comparisons by browsing profile, and the standardized-price Kolmogorov-Smirnov D statistic.
+- `scripts/fig5_route_window.py`: Figure 5, price comparisons by advance window, and Dunn pairwise tests with Bonferroni correction.
+- `scripts/build_submission_zip.ps1`: builds the distribution archive.
+
+The labels `v-may2026` and `v-validation-nov2026` appear in the historical study materials. Their source snapshots and Git history are not bundled in this folder, and the labels have not been verified against published releases. The current source includes later corrections; the supplied datasets remain historical records.
+
+To generate the figures from the supplied dataset, run from the project root:
+
+```powershell
+pip install -r scripts\requirements.txt
+python scripts\fig4_profile_hour.py
+python scripts\fig5_route_window.py
+```
+
+The scripts write `grafico_hora_privacidade_id_print.pdf` and `grafico_decaimento_antecedencia.pdf` to the working directory. Each accepts an optional Excel file path as its first argument. These analyses read the dataset without changing it. See [data/README.md](data/README.md) for their scope.
 
 ## 🎬 Video Demonstration
 
 A demonstration of the graphical interface is available at:
 
-[Watch the demonstration video](https://l1nk.dev/OhEzdX2)
+[Watch the demonstration video](https://drive.google.com/drive/folders/18RNDDT9tIu_Wuykjsu_6VHyUBm1ZQZV1)
 
 ## ⚙️ Configuration
 
@@ -105,9 +111,9 @@ Example:
 
 ```ini
 [GSHEETS]
-credentials_file = credentials/your-service-account-key.json
-spreadsheet_id = YOUR_SPREADSHEET_ID
-worksheet_name = Data
+arquivo_credenciais = credentials/your-service-account-key.json
+id_planilha = YOUR_SPREADSHEET_ID
+nome_aba = Dados
 
 [ANTIDETECT]
 humanize = True
@@ -121,13 +127,15 @@ list =
 
 To use Google Sheets, create a Service Account in Google Cloud, download its JSON credential file, and share the target spreadsheet with the Service Account email address.
 
+If Chrome is installed in a custom location, add `[CHROME]` with `path` set to the browser executable in the local configuration. Each browser run uses a fresh temporary profile, including the mode labeled `Normal (com cookies)`; cookies are not carried between runs.
+
 ## 📤 Generated Outputs
 
 - `DADOS_BRUTOS/`: Excel files generated for each experiment.
-- `LOGS/`: screenshots, compressed raw HTML, and temporary Chrome profiles.
+- `LOGS/`: screenshots and compressed raw HTML. Chrome profiles are created in the operating system's temporary directory and removed when the collection finishes.
 - Google Sheets: when configured, rows are appended to the selected worksheet.
 
-When `save_html=True`, the system stores HTML as `.html.gz`, computes its MD5 hash, and may remove the file after data persistence after checking the hash before deletion.
+When `save_html=True`, the system stores HTML as `.html.gz` and computes an MD5 checksum for local file comparison. The cleanup routine checks the recorded checksum when available and removes transient HTML after data persistence, including when only Excel is used. Screenshots are retained. The checksum does not provide protection against deliberate tampering.
 
 ## 📂 Project Structure
 
@@ -148,28 +156,40 @@ AirPrice/
 |   `-- DOCUMENTACAO_TECNICA.md
 |
 |-- data/
-|   |-- analise.xlsx
+|   |-- README.md
+|   |-- flight_data_may2026.xlsx
 |   |-- architecture.pdf
 |   |-- use-case-diagram.pdf
-|   |-- diagrama_casos_de_uso.png
 |   |-- class-diagram.pdf
 |   |-- diagrama_classes.png
-|   |-- sequence-diagram-summary.pdf
 |   |-- diagram_sequence.png
 |   |-- sequence-diagram-full.pdf
 |   |-- sequence_diagram.png
-|   |-- hist&expo.png
 |   |-- home.png
 |   |-- manual.png
 |   |-- scheduler.png
-|   |-- sequence_diagram.png
 |   `-- settings.png
 |
 |-- scripts/
+|   |-- fig4_profile_hour.py
+|   |-- fig5_route_window.py
+|   |-- requirements.txt
 |   `-- build_submission_zip.ps1
 |
-|-- DADOS_BRUTOS/
-|-- LOGS/
+|-- tests/
+|   `-- test_price_extraction.py
+|
+|-- validation/
+|   |-- README.md
+|   `-- 2026-11-18/
+|       |-- VALIDATION_PROTOCOL.md
+|       |-- resultados_por_consulta.csv
+|       |-- tentativas_validacao.csv
+|       |-- resumo_numeros.csv
+|       `-- conferencia_VALID_20261118.xlsx
+|
+|-- DADOS_BRUTOS/ (created at runtime; ignored by Git)
+|-- LOGS/ (created at runtime; ignored by Git)
 |
 |-- README.md
 |-- SECURITY.md
@@ -191,18 +211,39 @@ For architecture, execution flow, dataset structure, evidence handling, and curr
 
 ## 📖 UML Modeling
 
-The technical documentation references the following diagrams under `data/` (`.png` for direct browser viewing and `.pdf` for the corresponding downloadable version):
+The technical documentation references the following diagrams under `data/`:
 
-| 📊 **Use Case Diagram** ([png](data/diagrama_casos_de_uso.png) · [pdf](data/use-case-diagram.pdf)): operator interactions with the tool, including manual collection, scheduling, history/re-upload to Google Sheets, and settings.
-| 🏗️ **Class Diagram** ([png](data/diagrama_classes.png) · [pdf](data/class-diagram.pdf)): static software structure, including `ScraperApp`, its Tkinter pages, the collection orchestrator in `scraper_passagens.py`, `LatamScraper`, and scraper utilities.
-| 🔄 **Sequence Diagram (complete)** ([png](data/sequence_diagram.png) · [pdf](data/sequence-diagram-full.pdf)): end-to-end collection pipeline, including driver creation, retry after an invalid session, blocking/CAPTCHA detection, Excel persistence, optional Google Sheets upload, and raw-HTML cleanup after MD5 checking.
-| 🔄 **Sequence Diagram (simplified)** ([png](data/diagram_sequence.png) · [pdf](data/sequence-diagram-summary.pdf)): happy-path overview from User → GUI → Scheduler → Collection Module → LATAM → Google Sheets.
+- 📊 **Use Case Diagram** ([pdf](data/use-case-diagram.pdf)): operator interactions with the tool, including manual collection, scheduling, history/re-upload to Google Sheets, and settings.
+- 🏗️ **Class Diagram** ([png](data/diagrama_classes.png) · [pdf](data/class-diagram.pdf)): structural overview of the application, including `ScraperApp`, its Tkinter pages, and collection orchestration. LATAM extraction is implemented by the function `latam_scraper.scrape_latam()`.
+- 🔄 **Conceptual sequence** ([png](data/sequence_diagram.png)): collection, evidence handling, and persistence overview.
+- 🔄 **Historical detailed sequence** ([pdf](data/sequence-diagram-full.pdf)): an earlier collection flow, including earlier function names and cleanup assumptions.
+- 🔄 **Sequence Diagram (simplified)** ([png](data/diagram_sequence.png)): overview from User → GUI → Scheduler → Collection Module → LATAM → Google Sheets.
+
+The diagrams are supplementary study materials. See the technical documentation and current source for browser launch details and later corrections.
 
 ## 🗂️ Supplementary Materials
 
-- [Analysis spreadsheet](data/analise.xlsx): complete dataset included with the study materials.
+- [Dataset](data/flight_data_may2026.xlsx): complete dataset of the May 2026 collection used in the paper.
 - [Architecture diagram](data/architecture.pdf): overview of software modules and their relationships.
-- GUI screenshots: [home](data/home.png), [manual collection](data/manual.png), [scheduler](data/scheduler.png), [history and export](<data/hist&expo.png>), and [settings](data/settings.png).
+- GUI screenshots: [home](data/home.png), [manual collection](data/manual.png), [scheduler](data/scheduler.png), and [settings](data/settings.png).
+
+## Verification and Distribution Package
+
+After installing the dependencies, run the price-parsing regression checks from the project root:
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+These checks use local fixtures and do not query the airline portal.
+
+To create the ZIP, run:
+
+```powershell
+powershell -NoProfile -File scripts\build_submission_zip.ps1
+```
+
+The archive is written to `scripts/airprice-software.zip` and is ignored by Git. Generate it when a downloadable package is needed; it is not part of the source tree published to GitHub. It includes source code, tests, documentation, configuration examples, and selected public materials from `data/` and `validation/`. Local settings, credentials, generated data in `DADOS_BRUTOS/`, execution evidence in `LOGS/`, browser profiles, and caches are excluded.
 
 ## 🔒 Security
 

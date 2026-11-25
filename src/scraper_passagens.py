@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 scraper_passagens.py — Core module of the AirPrice system.
 
@@ -18,6 +19,7 @@ from tkinter import messagebox, scrolledtext, ttk, filedialog
 from tkcalendar import DateEntry
 from selenium import webdriver
 from selenium.common.exceptions import WebDriverException
+from selenium.webdriver.remote.command import Command
 import pandas as pd
 import os
 import time
@@ -25,8 +27,14 @@ import sys
 import threading
 import random
 import gzip
+import re
 import shutil
 import tempfile
+import json
+import socket
+import subprocess
+import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 import gspread
@@ -35,7 +43,7 @@ import warnings
 import configparser
 
 # Import shared utilities
-from scrapers_utils import remove_html_log, hash_gz_file, _build_record, interruptible_sleep
+from scrapers_utils import remove_html_log, hash_gz_file
 
 warnings.simplefilter("ignore", UserWarning)
 
@@ -65,8 +73,10 @@ AVAILABLE_ROUTES = {
     "JPA -> BSB ":    ("JPA", "BSB"), #(João Pessoa - Brasília)
 }
 
-USER_AGENTS = {
-    "Chrome Desktop (default)":
+# Historical user-agent strings are retained for reference. Current USER_AGENTS
+# entries use Chrome's native user agent; only the label is written to the dataset.
+USER_AGENTS_MAY2026 = {
+    "Chrome Desktop (padrao)":
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/147.0.0.0 Safari/537.36",
@@ -76,9 +86,15 @@ USER_AGENTS = {
         "Chrome/147.0.0.0 Safari/537.36",
 }
 
+USER_AGENTS = {
+    "Chrome Desktop (padrao)": None,
+    "Chrome Normal": None,
+}
+
+
 PRIVACY_MODES = [
-    "No cookies (clean profile)",
-    "Normal (with cookies)",
+    "Sem cookies (perfil limpo)",
+    "Normal (com cookies)",
     "Incognito",
 ]
 
@@ -105,6 +121,17 @@ def is_driver_session_invalid(driver):
         return False
     except WebDriverException:
         return True
+
+def humanized_delay(min_s=1.5, max_s=4.5, enabled=True):
+    # A Stop click ends the wait early without raising an exception.
+    if not enabled:
+        return
+    wait_time = random.uniform(min_s, max_s)
+    end_time = time.time() + wait_time
+    while time.time() < end_time:
+        if stop_event.is_set():
+            break
+        time.sleep(min(0.3, end_time - time.time()))
 
 
 def start_thread(func, *args):
@@ -155,7 +182,7 @@ def save_raw_html(driver, platform, experiment_id):
         return None, ""
 
 
-def save_screenshot(driver, platform, experiment_id, error_tag="error"):
+def save_screenshot(driver, platform, experiment_id, error_tag="erro"):
     if is_driver_session_invalid(driver):
         if app_instance:
             app_instance.log_warn("Screenshot was not saved: Chrome session was already closed.")
@@ -185,22 +212,34 @@ def build_no_data_record(platform, origin, destination, flight_date_str,
         f"&destination={destination.upper()}"
         "&adt=1&chd=0&inf=0&trip=OW&cabin=Y&redemption=false&sort=RECOMMENDED"
     )
-    return _build_record(
-        platform=platform,
-        url=url,
-        origin=origin,
-        destination=destination,
-        flight_date_str=flight_date_str,
-        advance_days=(flight_date_dt - current_time).days,
-        price_value=None,
-        departure_time="N/D",
-        arrival_time="N/D",
-        privacy_mode=privacy_mode,
-        user_agent_label=user_agent_label,
-        current_time=current_time,
-        experiment_id=experiment_id,
-        captcha_detected=False,
-    )
+    # Empty rows use readable IDs and the short labels present in the study data.
+    return {
+        "id_coleta": (
+            f"{platform}_{origin.upper()}_{destination.upper()}_"
+            f"{flight_date_str}_{current_time.strftime('%Y%m%d%H%M%S')}"
+        ),
+        "data_hora_local": current_time.strftime("%Y-%m-%d %H:%M:%S"),
+        "janela_horario": (
+            "Madrugada" if current_time.hour < 6 else
+            "Manha" if current_time.hour < 12 else
+            "Tarde" if current_time.hour < 18 else
+            "Noite"
+        ),
+        "plataforma": platform,
+        "url_consultada": url,
+        "origem": origin.upper(),
+        "destino": destination.upper(),
+        "data_voo": flight_date_str,
+        "dias_antecedencia": (flight_date_dt - current_time).days,
+        "preco_brl": None,
+        "hora_saida": "N/D",
+        "hora_chegada": "N/D",
+        "modo_privacidade": privacy_mode,
+        "user_agent_label": user_agent_label,
+        "captcha_detectado": False,
+        "dia_semana_busca": current_time.strftime("%A"),
+        "experimento_id": experiment_id,
+    }
 
 
 def load_config():
@@ -217,52 +256,248 @@ def save_config(cfg):
 
 # ─── SELENIUM ──────────────────────────────────────────────────────────────────
 
-def create_driver(privacy_mode="No cookies (clean profile)", headless=False,
-                 user_agent_label=None, proxy=None):
-    options = webdriver.ChromeOptions()
-    options.set_capability("goog:loggingPrefs", {"performance": "ALL"})
-    temporary_profile = None
+# Chrome starts as a separate process. Selenium attaches through its local
+# debugging port and disconnects during navigation before reading the result.
 
-    ua = USER_AGENTS.get(user_agent_label or "") or next(iter(USER_AGENTS.values()))
-    options.add_argument(f"--user-agent={ua}")
-
-    if privacy_mode == "Incognito":
-        options.add_argument("--incognito")
-    elif privacy_mode == "Normal (with cookies)":
-        pass
+def _find_chrome():
+    """Return the chrome.exe path (config.ini [CHROME] path > default paths > registry)."""
+    cfg = load_config()
+    candidates = [cfg.get("CHROME", "path", fallback="").strip()]
+    if os.name == "nt":
+        candidates += [
+            os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
+        ]
+        try:
+            import winreg
+            for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                try:
+                    with winreg.OpenKey(root, r"Software\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe") as k:
+                        candidates.append(winreg.QueryValue(k, None))
+                except OSError:
+                    pass
+        except ImportError:
+            pass
     else:
-        temporary_profile = tempfile.mkdtemp(prefix="chrome_profile_")
-        options.add_argument(f"--user-data-dir={temporary_profile}")
+        candidates += [shutil.which(n) or "" for n in
+                       ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")]
+        candidates.append("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    configured = candidates[0]
+    if configured and Path(configured).is_file():
+        return configured  # an explicit path in config.ini always wins
+    # Several Chrome installs can coexist (e.g. an old system-wide copy in
+    # Program Files and an up-to-date per-user copy in LocalAppData). Use the
+    # newest one: an outdated Chrome is much more likely to be refused.
+    found = []
+    for c in candidates[1:]:
+        if c and Path(c).is_file() and c not in [f[1] for f in found]:
+            found.append((_chrome_version_tuple(c), c))
+    if found:
+        return max(found)[1]
+    raise FileNotFoundError(
+        "Google Chrome not found. Install Chrome or set its path in "
+        "config/config.ini, section [CHROME], key path."
+    )
 
+
+def _chrome_version(path):
+    """Chrome version as text, read from the version folder next to chrome.exe
+    (Windows) or from `chrome --version` (other systems). '' if unknown."""
+    folder = Path(path).parent
+    versions = [d.name for d in folder.iterdir()
+                if d.is_dir() and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", d.name)] \
+        if folder.is_dir() else []
+    if versions:
+        return max(versions, key=lambda v: tuple(int(x) for x in v.split(".")))
+    if os.name != "nt":
+        try:
+            out = subprocess.run([path, "--version"], capture_output=True,
+                                 text=True, timeout=10).stdout
+            m = re.search(r"\d+\.\d+\.\d+\.\d+", out)
+            if m:
+                return m.group(0)
+        except Exception:
+            pass
+    return ""
+
+
+def _chrome_version_tuple(path):
+    v = _chrome_version(path)
+    return tuple(int(x) for x in v.split(".")) if v else (0,)
+
+
+# Requests to Chrome's local debugging port must never go through a proxy.
+_local_http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _wait_for_debug_port(port, process, timeout=30):
+    end_time = time.time() + timeout
+    while time.time() < end_time:
+        if process.poll() is not None:
+            raise RuntimeError("Chrome exited right after starting.")
+        try:
+            with _local_http.open(f"http://127.0.0.1:{port}/json/version", timeout=2):
+                return
+        except Exception:
+            time.sleep(0.3)
+    raise TimeoutError("Chrome did not open the debugging port in time.")
+
+
+def _kill_chrome_process(process):
+    if not process or process.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                capture_output=True, timeout=15,
+            )
+        else:
+            process.terminate()
+        process.wait(timeout=10)
+    except Exception:
+        try:
+            process.kill()
+        except Exception:
+            pass
+
+
+class AttachedChrome(webdriver.Chrome):
+    """Driver attached to a Chrome started as a regular process.
+
+    ChromeDriver does not launch the browser; it only connects through the
+    debugging port. Quitting the driver also ends the Chrome process.
+    """
+
+    _chrome_process = None
+    _debug_port = None
+
+    def _tab_title(self, target_id):
+        try:
+            with _local_http.open(
+                f"http://127.0.0.1:{self._debug_port}/json/list", timeout=5
+            ) as r:
+                for target in json.loads(r.read()):
+                    if target.get("id") == target_id:
+                        return target.get("title", ""), target.get("url", "")
+        except Exception:
+            pass
+        return "", ""
+
+    def open_url_detached(self, url, max_wait_s=45, should_stop=None):
+        """Open the URL with ChromeDriver disconnected, then reconnect.
+
+        No automation session is attached to the page during the initial load;
+        Selenium reconnects only to read the result.
+        """
+        self.execute(Command.QUIT)  # ends only the session; Chrome stays open
+        target_id = None
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self._debug_port}/json/new?"
+                + urllib.parse.quote(url, safe=""),
+                method="PUT",
+            )
+            with _local_http.open(req, timeout=15) as r:
+                target_id = json.loads(r.read()).get("id")
+
+            start = time.time()
+            results_title_since = None
+            while time.time() - start < max_wait_s:
+                if should_stop and should_stop():
+                    break
+                title, current_url = self._tab_title(target_id)
+                t = title.lower()
+                # Portal texts kept in Portuguese (do not translate).
+                if "/erro/" in current_url or "demorando" in t:
+                    break
+                if "sele" in t and "voo" in t:  # "Selecao de voos"
+                    results_title_since = results_title_since or time.time()
+                    if time.time() - results_title_since >= 12:
+                        break
+                time.sleep(1)
+        finally:
+            options = webdriver.ChromeOptions()
+            options.debugger_address = f"127.0.0.1:{self._debug_port}"
+            options.set_capability("goog:loggingPrefs", {"performance": "ALL"})
+            self.start_session(options.to_capabilities())
+            self.set_page_load_timeout(60)
+            self.set_script_timeout(15)
+
+        if target_id and target_id in self.window_handles:
+            for h in list(self.window_handles):
+                if h != target_id:
+                    try:
+                        self.switch_to.window(h)
+                        self.close()
+                    except Exception:
+                        pass
+            self.switch_to.window(target_id)
+        elif self.window_handles:
+            self.switch_to.window(self.window_handles[-1])
+
+    def quit(self):
+        try:
+            super().quit()
+        except Exception:
+            pass
+        _kill_chrome_process(self._chrome_process)
+
+
+def create_driver(privacy_mode="Sem cookies (perfil limpo)", headless=False,
+                 user_agent_label=None, proxy=None):
+    # Every mode starts from an empty profile; cookies are not reused between runs.
+    temporary_profile = tempfile.mkdtemp(prefix="chrome_profile_")
+
+    chrome_path = _find_chrome()
+    if app_instance:
+        version = _chrome_version(chrome_path) or "unknown version"
+        app_instance.log_info(f"Chrome: {chrome_path} ({version})")
+    port = _free_port()
+    args = [
+        chrome_path,
+        f"--remote-debugging-port={port}",
+        f"--user-data-dir={temporary_profile}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--window-size=1366,900",
+    ]
+    if privacy_mode == "Incognito":
+        args.append("--incognito")
+    ua = USER_AGENTS.get(user_agent_label or "")
+    if ua:
+        args.append(f"--user-agent={ua}")
     if headless:
-        options.add_argument("--headless=new")
-        options.add_argument("--disable-gpu")
-        options.add_argument("--window-size=1920,1080")
-        options.add_argument("--disable-software-rasterizer")
+        # The legacy headless option minimizes and moves a regular Chrome window.
+        args += ["--window-position=-32000,-32000", "--start-minimized"]
+    if proxy:
+        args.append(f"--proxy-server={proxy}")
+    args.append("about:blank")
 
-    if proxy:    
-        options.add_argument(f"--proxy-server={proxy}")
+    process = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        _wait_for_debug_port(port, process)
+        options = webdriver.ChromeOptions()
+        options.debugger_address = f"127.0.0.1:{port}"
+        options.set_capability("goog:loggingPrefs", {"performance": "ALL"})
+        driver = AttachedChrome(options=options)
+    except Exception:
+        _kill_chrome_process(process)
+        shutil.rmtree(temporary_profile, ignore_errors=True)
+        raise
 
-    options.add_argument("--disable-dev-shm-usage")
-    options.add_argument("--no-sandbox")
-    options.add_argument("--no-first-run")
-    options.add_argument("--no-default-browser-check")
-    options.add_argument("--disable-blink-features=AutomationControlled")
-    options.add_experimental_option("excludeSwitches", ["enable-automation"])
-    options.add_experimental_option("useAutomationExtension", False)
-
-    driver = webdriver.Chrome(options=options)
+    driver._chrome_process = process
+    driver._debug_port = port
     driver.set_page_load_timeout(60)
     driver.set_script_timeout(15)
-    if temporary_profile:
-        driver._temporary_profile = temporary_profile
-    try:
-        driver.execute_cdp_cmd("Network.enable", {})
-    except Exception:
-        pass
-    driver.execute_script(
-        "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
-    )
+    driver._temporary_profile = temporary_profile
     return driver
 
 
@@ -288,7 +523,7 @@ def run_experiment(app_ctrl, config):
     if proxy_enabled:
         if proxy_list:
             proxy = random.choice(proxy_list)
-            app_ctrl.log_info(f"Selected proxy: {proxy}")
+            app_ctrl.log_info("Selected a proxy from the configured list.")
         else:
             app_ctrl.log_warn("Proxy is enabled, but the proxy list is empty.")
 
@@ -324,13 +559,13 @@ def run_experiment(app_ctrl, config):
 
                 driver_privacy_mode = privacy_mode_value
                 if (
-                    privacy_mode_value == "No cookies (clean profile)"
+                    privacy_mode_value == "Sem cookies (perfil limpo)"
                     and driver_attempt > 1
                 ):
                     driver_privacy_mode = "Incognito"
                     app_ctrl.log_warn(
                         "Clean profile returned no price; falling back to "
-                        "Incognito, which was the previous behavior for this mode."
+                        "Incognito for the second attempt."
                     )
 
                 driver = create_driver(
@@ -371,7 +606,7 @@ def run_experiment(app_ctrl, config):
                         driver,
                         platform,
                         scraper_kwargs["experiment_id"],
-                        "no_data",
+                        "sem_dados",
                     )
 
                 if antidetect["save_html"]:
@@ -396,7 +631,7 @@ def run_experiment(app_ctrl, config):
             except Exception as e:
                 app_ctrl.log_err(f"Error in repetition {rep}: {e}")
                 if antidetect["screenshot"] and not is_driver_session_invalid(driver):
-                    save_screenshot(driver, platform, f"{exp_id}_R{rep}", "error")
+                    save_screenshot(driver, platform, f"{exp_id}_R{rep}", "erro")
             finally:
                 if driver:
                     try:
@@ -410,7 +645,11 @@ def run_experiment(app_ctrl, config):
                     except Exception:
                         pass
                     if temporary_profile:
-                        shutil.rmtree(temporary_profile, ignore_errors=True)
+                        for _ in range(10):
+                            shutil.rmtree(temporary_profile, ignore_errors=True)
+                            if not Path(temporary_profile).exists():
+                                break
+                            time.sleep(0.5)
 
         all_results.extend(results)
         app_ctrl.log_ok(f"Rep {rep}: {len(results)} record(s) collected.")
@@ -418,7 +657,7 @@ def run_experiment(app_ctrl, config):
         if rep < repetitions and not stop_event.is_set():
             wait_time = random.uniform(8, 20)
             app_ctrl.log_info(f"Waiting {wait_time:.1f}s before the next repetition...")
-            interruptible_sleep(wait_time, wait_time, enabled=antidetect["humanize"], should_stop=stop_event.is_set)
+            humanized_delay(wait_time, wait_time, enabled=antidetect["humanize"])
 
     if not all_results and config.get("record_no_data", False):
         all_results.append(
@@ -464,7 +703,7 @@ def run_platforms_sequentially(app_ctrl, platforms, base_config):
         config = {
             **base_config,
             "platform": plat,
-            "experiment_id": f"{base_config['experimento_id']}_{plat}",
+            "experiment_id": f"{base_config['experiment_id']}_{plat}",
         }
 
         try:
@@ -494,7 +733,7 @@ def run_routes_sequentially(app_ctrl, routes, platforms, base_config):
         route_config = {
             **base_config,
             "route_label": route_label,
-            "experiment_id": f"{base_config['experimento_id']}_ROTA{idx}",
+            "experiment_id": f"{base_config['experiment_id']}_ROTA{idx}",
         }
 
         app_ctrl.log_info(f"\nScheduler - Route {idx}/{total_routes}: {route_label}")
@@ -505,7 +744,7 @@ def run_routes_sequentially(app_ctrl, routes, platforms, base_config):
         if idx < total_routes and not stop_event.is_set():
             wait_time = random.uniform(10, 20)
             app_ctrl.log_info(f"Scheduler - waiting {wait_time:.1f}s before the next route...")
-            interruptible_sleep(wait_time, wait_time, enabled=True, should_stop=stop_event.is_set)
+            humanized_delay(wait_time, wait_time, enabled=True)
     return route_results
 
 def run_scheduler(app_ctrl, config):
@@ -525,7 +764,7 @@ def run_scheduler(app_ctrl, config):
 
         app_ctrl.log_ok(
             f"Scheduler started: {len(routes)} route(s), 1 repetition per route, "
-            f"{len(config.get('janelas_dias', [30]))} window(s), "
+            f"{len(config.get('advance_windows_days', [30]))} window(s), "
             f"interval={intervalo}min +-{jitter}min"
         )
         app_ctrl.set_scheduler_status(True)
@@ -545,7 +784,7 @@ def run_scheduler(app_ctrl, config):
                 cycle_config = {
                     **config,
                     "flight_date_str": dynamic_flight_date,
-                    "experiment_id": f"{config['experimento_id']}_C{cycle}_{advance_window}D",
+                    "experiment_id": f"{config['experiment_id']}_C{cycle}_{advance_window}D",
                     "record_no_data": True,
                 }
                 
@@ -606,7 +845,7 @@ def clean_html_logs_with_hash(app_ctrl, html_logs):
     )
 
 
-def upload_to_google_sheets(app_ctrl, df, credentials_file, spreadsheet_id, worksheet_name="Data"):
+def upload_to_google_sheets(app_ctrl, df, credentials_file, spreadsheet_id, worksheet_name="Dados"):
     if app_ctrl is None:
         class _ConsoleAppCtrl:
             def log_info(self, msg): print(msg)
@@ -681,7 +920,7 @@ def upload_to_google_sheets(app_ctrl, df, credentials_file, spreadsheet_id, work
         return True
 
     except gspread.exceptions.SpreadsheetNotFound:
-        app_ctrl.log_err(f"[GSheets] Spreadsheet not found: {spreadsheet_id}")
+        app_ctrl.log_err("[GSheets] Spreadsheet not found. Check the configured ID and permissions.")
         app_ctrl.error(
             "Google Sheets",
             "Spreadsheet not found. Check the ID and sharing permissions.",
@@ -703,8 +942,8 @@ def normalize_dataset_columns(df):
 
 def save_and_upload(app_ctrl, results, exp_id, html_logs=None):
     """
-    Save the Excel file, upload to Google Sheets, and, after upload confirmation,
-    remove the HTML log files after verifying their MD5 hashes.
+    Save Excel, optionally upload to Google Sheets, and clean up HTML logs.
+    Recorded MD5 hashes are checked when available, including without an upload.
     """
     df = pd.DataFrame(results)
     df = normalize_dataset_columns(df)
@@ -712,9 +951,9 @@ def save_and_upload(app_ctrl, results, exp_id, html_logs=None):
     save_excel(df, exp_id)
 
     cfg   = load_config()
-    credentials_path  = cfg.get("GSHEETS", "credentials_file", fallback="")
-    id_pl = cfg.get("GSHEETS", "spreadsheet_id",         fallback="")
-    worksheet   = cfg.get("GSHEETS", "worksheet_name",             fallback="Data")
+    credentials_path  = cfg.get("GSHEETS", "arquivo_credenciais", fallback="")
+    id_pl = cfg.get("GSHEETS", "id_planilha",         fallback="")
+    worksheet   = cfg.get("GSHEETS", "nome_aba",             fallback="Flight Data ETL")
 
     if credentials_path and id_pl:
         app_ctrl.log_info("[GSheets] Sending to Google Sheets...")
@@ -747,9 +986,9 @@ def save_and_upload(app_ctrl, results, exp_id, html_logs=None):
 
 def upload_file_to_sheets(app_ctrl, xlsx_path):
     cfg   = load_config()
-    credentials_path  = cfg.get("GSHEETS", "credentials_file", fallback="")
-    id_pl = cfg.get("GSHEETS", "spreadsheet_id",         fallback="")
-    worksheet   = cfg.get("GSHEETS", "worksheet_name",             fallback="Data")
+    credentials_path  = cfg.get("GSHEETS", "arquivo_credenciais", fallback="")
+    id_pl = cfg.get("GSHEETS", "id_planilha",         fallback="")
+    worksheet   = cfg.get("GSHEETS", "nome_aba",             fallback="Dados")
 
     if not credentials_path or not id_pl:
         app_ctrl.warn("Google Sheets", "Configure credentials before sending.")
@@ -785,7 +1024,7 @@ class ScraperApp(tk.Tk):
         self._setup_styles()
 
         container = ttk.Frame(self)
-        container.pack(side="top", fill="both", expand=True, padx=15, pady=10)
+        container.pack(side="top", fill="x", expand=False, padx=15, pady=(10, 0))
         container.grid_rowconfigure(0, weight=1)
         container.grid_columnconfigure(0, weight=1)
 
@@ -803,8 +1042,13 @@ class ScraperApp(tk.Tk):
         log_frame.pack(side="bottom", fill="x", padx=50, pady=(0, 0))
         
         
-        log_frame.configure(height=600)
-        log_frame.pack_propagate(False)
+        log_frame.pack(
+            side="top",
+            fill="both",
+            expand=True,
+            padx=50,
+            pady=(8, 10),
+        )
 
         self.log_widget = scrolledtext.ScrolledText(
             log_frame, height=14, wrap=tk.WORD, state="disabled",
@@ -839,12 +1083,11 @@ class ScraperApp(tk.Tk):
         s.configure("TSpinbox",     font=("Segoe UI", 10))
 
         btn_defs = {
-            "Green":  ("#27AE60", "#1E8449"),
-            "Blue":   ("#2980B9", "#1F618D"),
+            "Green":  ("#2CA55E", "#2CA55E"),
+            "Blue":   ("#2771A1", "#2771A1"),
             "Orange": ("#E67E22", "#CA6F1E"),
             "Red":    ("#E74C3C", "#CB4335"),
-            "Purple": ("#8E44AD", "#76448A"),
-            "Teal":   ("#16A085", "#117A65"),
+            "Teal":   ("#276155", "#276155"),
             "Gray":   ("#7F8C8D", "#626567"),
         }
         for name, (bg, active) in btn_defs.items():
@@ -857,6 +1100,10 @@ class ScraperApp(tk.Tk):
                   foreground=[("disabled", "#ECF0F1")])
 
     def show_frame(self, name):
+        for frame in self.frames.values():
+            frame.grid_remove()
+
+        self.frames[name].grid()
         self.frames[name].tkraise()
 
     def log(self, message, tag="neutral"):
@@ -915,7 +1162,7 @@ class StartPage(ttk.Frame):
                   font=("Segoe UI", 20, "bold"),
                   foreground="#1A3A5C").pack(pady=(28, 4))
         ttk.Label(self,
-                  text="Created by Anonymous",
+                  text="Created by Josilene Dias & Débora Santos",
                   font=("Segoe UI", 11, "italic"),
                   foreground="#6A7879").pack(pady=(0, 22))
 
@@ -1011,7 +1258,7 @@ class ExperimentPage(ttk.Frame):
         
         self.route_vars = {}
         for i, route in enumerate(list(AVAILABLE_ROUTES.keys())):
-            var = tk.BooleanVar(value=True)
+            var = tk.BooleanVar(value=(i == 0))  # Select the first route by default.
             self.route_vars[route] = var
             ttk.Checkbutton(routes_frame, text=route, variable=var).pack(side="left", padx=(0, 15), pady=2)
         
@@ -1028,20 +1275,20 @@ class ExperimentPage(ttk.Frame):
         ttk.Label(form, text="Flight Date:").grid(row=3, column=0, sticky="w", pady=5, padx=(0, 10))
         self.calendar = DateEntry(
             form, background="darkblue", foreground="white", borderwidth=2,
-            date_pattern="mm/dd/yyyy", locale="en_US", mindate=datetime.now()
+            date_pattern="dd/mm/yyyy", locale="en_US", mindate=datetime.now()
         )
         self.calendar.grid(row=3, column=1, sticky="ew", pady=5)
 
         ua_keys = list(USER_AGENTS.keys())
         ua_default = ua_keys[0] if ua_keys else ""
         self.ua_var   = lbl_combo(4, "User-Agent:", ua_keys, ua_default)
-        self.priv_var = lbl_combo(5, "Privacy Mode:", PRIVACY_MODES, "No cookies (clean profile)")
+        self.priv_var = lbl_combo(5, "Privacy Mode:", PRIVACY_MODES, "Sem cookies (perfil limpo)")
 
         ttk.Label(form, text="Repetitions (min. 1):").grid(row=6, column=0, sticky="w", pady=5, padx=(0, 10))
         self.rep_var = tk.IntVar(value=3)
         ttk.Spinbox(form, from_=3, to=10, textvariable=self.rep_var, font=("Segoe UI", 10)).grid(row=6, column=1, sticky="ew", pady=5)
 
-        ttk.Label(form, text="Headless Mode (no window):").grid(row=7, column=0, sticky="w", pady=5, padx=(0, 10))
+        ttk.Label(form, text="Minimize/off-screen Chrome:").grid(row=7, column=0, sticky="w", pady=5, padx=(0, 10))
         self.headless_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(form, variable=self.headless_var).grid(row=7, column=1, sticky="w", pady=5)
 
@@ -1096,7 +1343,7 @@ class ExperimentPage(ttk.Frame):
                 if idx < len(selected_routes) and not stop_event.is_set():
                     wait_time = random.uniform(10, 20)
                     self.controller.log_info(f"Waiting {wait_time:.1f}s before the next route...")
-                    interruptible_sleep(wait_time, wait_time, enabled=True, should_stop=stop_event.is_set)
+                    humanized_delay(wait_time, wait_time, enabled=True)
             
             if not stop_event.is_set():
                 summary = f"Collection completed: {routes_with_data}/{len(selected_routes)} route(s) with data, {total_records} saved record(s)."
@@ -1168,13 +1415,13 @@ class SchedulerPage(ttk.Frame):
         ttk.Label(cfg_frame, text="LATAM (fixed)", font=("Segoe UI", 10, "bold")).grid(row=3, column=1, sticky="w", pady=6)
 
         ttk.Label(cfg_frame, text="User-Agent:").grid(row=4, column=0, sticky="w", pady=6, padx=(0, 10))
-        self.ua_var = tk.StringVar(value="Chrome Desktop (default)")
+        self.ua_var = tk.StringVar(value="Chrome Desktop (padrao)")
         ttk.Combobox(
             cfg_frame, textvariable=self.ua_var, values=list(USER_AGENTS.keys()), state="readonly"
         ).grid(row=4, column=1, columnspan=3, sticky="ew", pady=6)
 
         ttk.Label(cfg_frame, text="Privacy Mode:").grid(row=5, column=0, sticky="w", pady=6, padx=(0, 10))
-        self.priv_var = tk.StringVar(value="No cookies (clean profile)")
+        self.priv_var = tk.StringVar(value="Sem cookies (perfil limpo)")
         ttk.Combobox(
             cfg_frame, textvariable=self.priv_var, values=PRIVACY_MODES, state="readonly"
         ).grid(row=5, column=1, columnspan=3, sticky="ew", pady=6)
@@ -1193,7 +1440,7 @@ class SchedulerPage(ttk.Frame):
         self.exp_var = tk.StringVar(value="SCHED-01")
         ttk.Entry(cfg_frame, textvariable=self.exp_var, font=("Segoe UI", 10)).grid(row=7, column=1, columnspan=3, sticky="ew", pady=6)
 
-        ttk.Label(cfg_frame, text="Headless Mode (no window):").grid(row=8, column=0, sticky="w", pady=6, padx=(0, 10))
+        ttk.Label(cfg_frame, text="Minimize/off-screen Chrome:").grid(row=8, column=0, sticky="w", pady=6, padx=(0, 10))
         self.headless_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(cfg_frame, variable=self.headless_var).grid(row=8, column=1, sticky="w", pady=6)
 
@@ -1379,15 +1626,15 @@ class SettingsPage(ttk.Frame):
 
         self.cred_var = lbl_entry(
             gs_frame, 0, "Credentials file (.json):",
-            cfg.get("GSHEETS", "credentials_file", fallback=""),
+            cfg.get("GSHEETS", "arquivo_credenciais", fallback=""),
         )
         self.plan_var = lbl_entry(
             gs_frame, 1, "Google Sheets Spreadsheet ID:",
-            cfg.get("GSHEETS", "spreadsheet_id", fallback=""),
+            cfg.get("GSHEETS", "id_planilha", fallback=""),
         )
         self.worksheet_var = lbl_entry(
             gs_frame, 2, "Worksheet name:",
-            cfg.get("GSHEETS", "worksheet_name", fallback="Data"),
+            cfg.get("GSHEETS", "nome_aba", fallback="Dados"),
         )
 
         ttk.Button(gs_frame, text="Select credential (.json)",
@@ -1463,9 +1710,9 @@ class SettingsPage(ttk.Frame):
         cfg = load_config()
         if not cfg.has_section("GSHEETS"):
             cfg.add_section("GSHEETS")
-        cfg["GSHEETS"]["credentials_file"] = self.cred_var.get()
-        cfg["GSHEETS"]["spreadsheet_id"]         = self.plan_var.get()
-        cfg["GSHEETS"]["worksheet_name"]            = self.worksheet_var.get()
+        cfg["GSHEETS"]["arquivo_credenciais"] = self.cred_var.get()
+        cfg["GSHEETS"]["id_planilha"]         = self.plan_var.get()
+        cfg["GSHEETS"]["nome_aba"]            = self.worksheet_var.get()
 
         if not cfg.has_section("ANTIDETECT"):
             cfg.add_section("ANTIDETECT")

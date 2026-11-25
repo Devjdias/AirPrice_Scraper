@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared extraction, normalization, cancellation, hashing, and record-building utilities."""
 
 import hashlib
@@ -17,11 +18,11 @@ def _normalize_price_text(text_value):
     if not text_value:
         return None
 
-    # Normalize whitespace characters and remove common multipliers
-    cleaned = text_value.replace("\xa0", "").strip()
+    # Price components may be separated by non-breaking spaces or line breaks.
+    cleaned = re.sub(r"\s+", "", text_value)
 
     # Remove a currency prefix when present while preserving the numeric value.
-    cleaned = re.sub(r'(?i)\b(brl|usd|eur|r\$)\b', '', cleaned)
+    cleaned = re.sub(r'(?i)(?:r\$|brl|usd|eur)', '', cleaned)
 
     # Keep only the main numeric group (e.g., "R$ 1.234,56" -> "1.234,56").
     m = re.search(r'([\d\.\,]+)', cleaned)
@@ -73,26 +74,27 @@ def _extract_price(card, selector):
         # Reject text that clearly describes duration or times
         if re.search(r'\d+\s*h(?:oras?)?|\d+\s*m(?:inutos?)?|\d{1,2}:\d{2}', text_value, re.IGNORECASE):
             # Accept only when an explicit currency marker is present
-            if not re.search(r'(?i)\b(r\$|brl|usd|eur)\b', text_value):
+            if not re.search(r'(?i)(?:r\$|\b(?:brl|usd|eur)\b)', text_value):
                 continue
+
+        # A selected child span can contain only the cents of a larger price.
+        if re.fullmatch(r"[.,]\s*\d{1,2}", text_value):
+            continue
 
         price = _normalize_price_text(text_value)
         if price is None:
             continue
 
-        has_currency = bool(re.search(r'(?i)\b(r\$|brl|usd|eur)\b', text_value))
-        candidates.append((price, has_currency, text_value))
+        has_currency = bool(re.search(r'(?i)(?:r\$|\b(?:brl|usd|eur)\b)', text_value))
+        has_decimal = bool(re.search(r"[.,]\d{2}(?!\d)", re.sub(r"\s+", "", text_value)))
+        candidates.append((price, 2 if has_currency else 1 if has_decimal else 0))
 
     if not candidates:
         return None
 
-    # Prefer extraction with a currency marker; if several exist, choose the lowest fare
-    with_currency = [p for p in candidates if p[1]]
-    if with_currency:
-        final_price = min(p[0] for p in with_currency)
-    else:
-        # Handle residual duration-like values that passed the checks above
-        final_price = min(p[0] for p in candidates)
+    # Prefer a complete currency/decimal amount over integer child fragments.
+    best_priority = max(p[1] for p in candidates)
+    final_price = min(p[0] for p in candidates if p[1] == best_priority)
 
     # Ignore values that are clearly invalid for B2C airfare in Brazil
     if final_price <= 0 or final_price < 10:
@@ -124,7 +126,7 @@ def _extract_stops(card, selector):
     return 1  
 
 
-# ─── LEGACY FUNCTIONS (file-system hash) ──────────────────────────────
+# ─── File hashing and cleanup ─────────────────────────────────────────
 
 def hash_gz_file(path) -> str:
     """Compute the MD5 hash of a saved compressed file for local verification."""
@@ -139,7 +141,7 @@ def hash_gz_file(path) -> str:
 
 
 def remove_html_log(path, expected_hash: str = "", log_fn=None) -> bool:
-    """Remove a raw HTML file after upload, checking its hash when available."""
+    """Remove a raw HTML file during cleanup, checking its hash when available."""
     path = Path(path)
     if not path.exists():
         if log_fn:
@@ -252,9 +254,9 @@ def extract_lowest_price(cards, price_selector, log_fn=None):
 # ─── Standard record construction ────────────────────────────────────────────
 
 def _build_record(platform, url, origin, destination, flight_date_str, advance_days,
-                     price_value, departure_time, arrival_time,
-                     privacy_mode, user_agent_label,
-                     current_time, experiment_id, captcha_detected=False):
+                  price_value, fare, departure_time, arrival_time,
+                  stops, duration, privacy_mode, user_agent_label,
+                  start_time, current_time, experiment_id, airline_override=None):
     """
     Build the standard dictionary for a collection record.
     The structure is aligned with DATASET_COLUMNS.
@@ -270,11 +272,18 @@ def _build_record(platform, url, origin, destination, flight_date_str, advance_d
         "data_voo":             flight_date_str,
         "dias_antecedencia":    advance_days,
         "preco_brl":            price_value,
+        "moeda_original":       "BRL",
+        "preco_moeda_original": price_value,
+        "cia_aerea":            airline_override if airline_override else platform,
+        "tarifa":               fare,          # extra field, not exported
         "hora_saida":           departure_time,
         "hora_chegada":         arrival_time,
+        "num_escalas":          stops,         # extra field, not exported
+        "duracao_voo":          duration,      # extra field, not exported
         "modo_privacidade":     privacy_mode,
         "user_agent_label":     user_agent_label,
-        "captcha_detectado":    captcha_detected,
+        "captcha_detectado":    False,
         "dia_semana_busca":     current_time.strftime("%A"),
         "experimento_id":       experiment_id,
+        "observacoes":          "",
     }

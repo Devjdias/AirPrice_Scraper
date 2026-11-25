@@ -6,6 +6,7 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .venv/
+.venv*/
 venv/
 env/
 
@@ -36,12 +37,20 @@ LOGS/
 *.png
 
 # Public supplemental artifacts used by README/documentation
-!data/*.xlsx
-!data/*.png
+!data/flight_data_may2026.xlsx
+!data/diagrama_classes.png
+!data/diagram_sequence.png
+!data/sequence_diagram.png
+!data/home.png
+!data/manual.png
+!data/scheduler.png
+!data/settings.png
+!validation/2026-11-18/conferencia_VALID_20261118.xlsx
 
 # OS/editor
 .DS_Store
 Thumbs.db
+Desktop.ini
 .idea/
 .vscode/
 *.swp
@@ -52,12 +61,24 @@ Thumbs.db
 # Logs and temporary files
 *.log
 *.tmp
+*.bak
+*.backup
+*.orig
+*.rej
 temp/
+grafico_hora_privacidade_id_print.pdf
+grafico_decaimento_antecedencia.pdf
 
 # Build and Packaging
 *.egg-info/
 dist/
 build/
+*.zip
+*.7z
+*.rar
+*.tar
+*.tar.gz
+*.tgz
 *$py.class
 *.so
 .Python

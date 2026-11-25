@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """LATAM-specific browser automation and fare extraction logic for AirPrice."""
 
 import re
@@ -14,6 +15,7 @@ from selenium.webdriver.common.by import By
 
 from scrapers_utils import (
     _build_record,
+    _extract_stops,
     extract_lowest_price,
     CollectionCancelled,
     _check_cancellation,
@@ -33,10 +35,13 @@ URL_TEMPLATE = (
 SELECTORS = {
     "flight_card": "[data-testid^='wrapper-card-flight-']",
     "flight_card_alt": "div[class*='cardFlight'], div[class*='FlightCard']",
-    "price": "[data-testid='wrapper-currency-amount'], [data-testid='wrapper-currency-amount'] span",
+    "price": "[data-testid='wrapper-currency-amount']",
     "price_alt": "span[class*='price'], span[class*='Price'], div[class*='amount']",
+    "fare": "[class*='fareFamily'], [data-testid*='fare']",
     "departure_time": "[data-testid$='-origin'] span",
     "arrival_time": "[data-testid$='-destination'] span",
+    "stops": "[data-testid*='details-anchor--link'] span",
+    "duration": "[data-testid$='-duration'] span:last-child",
     "spinner": "[class*='loading'], [class*='spinner'], [aria-label*='Loading']",
 }
 
@@ -164,7 +169,7 @@ def _close_cookie_banner(driver, log_fn, privacy_mode, should_stop=None):
     if "configuracoes de cookies" not in snap["text_without_accents"]:
         return False
 
-    prefer_reject = privacy_mode != "Normal (with cookies)"
+    prefer_reject = privacy_mode != "Normal (com cookies)"
     preferred_texts = (
         ["recusar todos os cookies", "rejeitar todos", "reject all"]
         if prefer_reject
@@ -316,19 +321,60 @@ def _extract_times_from_text(text_value):
             normalized.append(value_num)
     return normalized
 
+
+def _extract_duration_from_text(text_value):
+    # Match Portuguese duration labels displayed by the portal.
+    unaccented_text = _strip_accents(text_value).lower()
+    patterns = [
+        r"\b(\d{1,2}\s*h(?:\s*\d{1,2}\s*m(?:in)?)?)\b",
+        r"\b(\d{1,2}\s*horas?(?:\s*e\s*\d{1,2}\s*minutos?)?)\b",
+    ]
+    for pattern in patterns:
+        m = re.search(pattern, unaccented_text)
+        if m:
+            return m.group(1)
+    return "N/D"
+
+
+def _extract_stops_from_text(text_value):
+    # Match Portuguese connection labels displayed by the portal.
+    unaccented_text = _strip_accents(text_value).lower()
+    if any(p in unaccented_text for p in ("direto", "sem escala", "nonstop", "direct")):
+        return 0
+    m = re.search(r"\b(\d+)\s+escala", unaccented_text)
+    if m:
+        return int(m.group(1))
+    if "escala" in unaccented_text or "conexao" in unaccented_text:
+        return 1
+    return None
+
+
+def _normalize_latam_price(value):
+    # Parse Brazilian-format amounts and reject values below R$ 80.
+    value = value.replace(".", "").replace(",", ".")
+    try:
+        price = float(value)
+    except ValueError:
+        return None
+    if price <= 0 or price < 80:
+        return None
+    return price
+
+
 def _extract_lowest_price_from_text(cards, log_fn=None):
     prices = []
     for idx, card in enumerate(cards):
         text_value = _card_text(card)
-        matches = []
-        for pattern in (
-            r"(?:pre[c\u00e7]o.*?a partir de|brl|r\$)\s*([\d\.]+,\d{2})",
-            r"(?:pre[c\u00e7]o.*?a partir de|brl|r\$)\s*([\d\.]{2,})",
-        ):
-            matches.extend(re.findall(pattern, text_value, flags=re.IGNORECASE))
+        # Match each amount once, including its cents; never retry its integer prefix.
+        matches = re.findall(
+            r"(?:pre[c\u00e7]o[^\r\n]*?a partir de|brl|r\$)\s*"
+            r"(\d+(?:\.\d{3})*(?:,\s*\d{2})?)(?![\d.,])",
+            text_value,
+            flags=re.IGNORECASE,
+        )
         for raw_value in matches:
-            price = _normalize_price_text(raw_value)
-            if price is not None and price >= 80:
+            price = _normalize_latam_price(re.sub(r"\s+", "", raw_value))
+            if price is not None:
                 prices.append({"price": price, "card_index": idx})
 
     if not prices:
@@ -338,7 +384,7 @@ def _extract_lowest_price_from_text(cards, log_fn=None):
     if log_fn:
         log_fn(
             f"[PRICE] Text fallback: {len(prices)} price(s) | "
-            f"Lowest: R$ {best['preco']:.2f} (card #{best['card_index']})"
+            f"Lowest: R$ {best['price']:.2f} (card #{best['card_index']})"
         )
     return {
         "price": best["price"],
@@ -452,16 +498,25 @@ def _wait_for_cards(driver, log_fn, should_stop=None):
         log_fn("Timed out waiting for cards; checking anyway.")
         snap, reason = _diagnose_page_state(driver)
         log_fn(
-            f"Partial diagnosis: {reason} | title='{snap['titulo']}' | "
+            f"Partial diagnosis: {reason} | title='{snap['title']}' | "
             f"html={snap['html_len']} bytes"
         )
 
     _wait_for_spinner(driver, log_fn, should_stop=should_stop)
     return _find_cards(driver, log_fn)
 
+def _open_url(driver, url, should_stop=None):
+    """Open a URL. With the attached Chrome, the page loads while
+    Selenium is detached; otherwise (plain Selenium driver) it is driver.get()."""
+    if hasattr(driver, "open_url_detached"):
+        driver.open_url_detached(url, should_stop=should_stop)
+    else:
+        driver.get(url)
+
+
 def scrape_latam(driver, origin, destination, flight_date_str,
-                 experiment_id="E0", user_agent_label="Chrome Desktop (default)",
-                 privacy_mode="No cookies (clean profile)", log_fn=None,
+                 experiment_id="E0", user_agent_label="Chrome Desktop (padrao)",
+                 privacy_mode="Sem cookies (perfil limpo)", log_fn=None,
                  humanize=True, should_stop=None):
 
     def _log(msg):
@@ -481,7 +536,7 @@ def scrape_latam(driver, origin, destination, flight_date_str,
     try:
         _check_cancellation(should_stop)
         _log(f"Opening: {url}")
-        driver.get(url)
+        _open_url(driver, url, should_stop=should_stop)
         interruptible_sleep(5, 9, enabled=humanize, should_stop=should_stop)
         _close_cookie_banner(driver, _log, privacy_mode, should_stop=should_stop)
 
@@ -507,7 +562,7 @@ def scrape_latam(driver, origin, destination, flight_date_str,
                         should_stop=should_stop,
                     )
                     _check_cancellation(should_stop)
-                    driver.get(_url_retry(url, attempt))
+                    _open_url(driver, _url_retry(url, attempt), should_stop=should_stop)
                     interruptible_sleep(5, 9, enabled=humanize, should_stop=should_stop)
                     _close_cookie_banner(
                         driver,
@@ -543,7 +598,7 @@ def scrape_latam(driver, origin, destination, flight_date_str,
                 snap, reason = _diagnose_page_state(driver)
                 _log(
                     f"No cards on attempt {attempt}: {reason} | "
-                    f"title='{snap['titulo']}' | html={snap['html_len']} bytes"
+                    f"title='{snap['title']}' | html={snap['html_len']} bytes"
                 )
 
                 if (
@@ -568,6 +623,7 @@ def scrape_latam(driver, origin, destination, flight_date_str,
 
                     try:
                         card_text_value = _card_text(best_card)
+                        fare = _text_by_selector(best_card, SELECTORS["fare"])
                         departure_time = _extract_time(
                             best_card,
                             SELECTORS["departure_time"],
@@ -586,6 +642,13 @@ def scrape_latam(driver, origin, destination, flight_date_str,
                         if arrival_time == "N/D" and len(fallback_times) > 1:
                             arrival_time = fallback_times[1]
 
+                        stops = _extract_stops(best_card, SELECTORS["stops"])
+                        if stops is None:
+                            stops = _extract_stops_from_text(card_text_value)
+                        duration = _text_by_selector(best_card, SELECTORS["duration"])
+                        if duration == "N/D":
+                            duration = _extract_duration_from_text(card_text_value)
+
                         best_offer = _build_record(
                             platform="LATAM",
                             url=url,
@@ -594,20 +657,23 @@ def scrape_latam(driver, origin, destination, flight_date_str,
                             flight_date_str=flight_date_str,
                             advance_days=advance_days,
                             price_value=price_value,
+                            fare=fare,
                             departure_time=departure_time,
                             arrival_time=arrival_time,
+                            stops=stops,
+                            duration=duration,
                             privacy_mode=privacy_mode,
                             user_agent_label=user_agent_label,
+                            start_time=start_time,
                             current_time=current_time,
                             experiment_id=experiment_id,
-                            captcha_detected=False
                         )
 
                         results.append(best_offer)
                         _log(
                             f"OK: LATAM collection OK: {origin}->{destination} | "
                             f"R$ {price_value:.2f} | "
-                            f"{lowest_price_info['total_precos']} flights analyzed"
+                            f"{lowest_price_info['total_prices']} flights analyzed"
                         )
                     except Exception as e:
                         _log(f"Error processing best offer: {e}")
@@ -616,14 +682,14 @@ def scrape_latam(driver, origin, destination, flight_date_str,
                     _log(
                         f"Warning: no valid price found for "
                         f"{origin}->{destination} on {flight_date_str}. "
-                        f"Diagnosis: {reason} | title='{snap['titulo']}' | "
+                        f"Diagnosis: {reason} | title='{snap['title']}' | "
                         f"html={snap['html_len']} bytes"
                     )
             else:
                 snap, reason = _diagnose_page_state(driver)
                 _log(
                     f"No flight card found for {origin}->{destination}. "
-                    f"Final diagnosis: {reason} | title='{snap['titulo']}' | "
+                    f"Final diagnosis: {reason} | title='{snap['title']}' | "
                     f"html={snap['html_len']} bytes"
                 )
 
@@ -664,7 +730,7 @@ def scrape_latam(driver, origin, destination, flight_date_str,
         _log(f"Traceback: {traceback.format_exc()}")
 
     if captcha and not results:
-        _log("Collection blocked by CAPTCHA; no empty record will be saved.")
+        _log("Collection blocked by CAPTCHA; the scraper returned no fare.")
 
     _log(
         f"Collection completed: {len(results)} record(s) | "

@@ -1,9 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 coleta_tcc.py — Standardized academic collection script for the AirPrice system.
 
 Runs all routes registered in `AVAILABLE_ROUTES` without the graphical interface
 for the study advance-purchase windows (7, 15, 30, and 90 days), always in
-headless mode and with empty-row recording when a route returns no fare
+minimized/off-screen Chrome and with empty-row recording when a route returns no fare
 (`record_no_data`).
 
 The goal is not to identify the best purchase date, but to record the observed
@@ -70,8 +71,8 @@ def main():
 
         base_config = {
             "flight_date_str": flight_date,
-            "user_agent_label": "Chrome Desktop (default)",
-            "privacy_mode": "No cookies (clean profile)",
+            "user_agent_label": "Chrome Desktop (padrao)",
+            "privacy_mode": "Sem cookies (perfil limpo)",
             "experiment_id": f"EXTRACAO_{advance_window}D",
             "repetitions": 1,
             "headless": True,
