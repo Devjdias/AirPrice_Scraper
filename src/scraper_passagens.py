@@ -1284,7 +1284,7 @@ class ExperimentPage(ttk.Frame):
         self.ua_var   = lbl_combo(4, "User-Agent:", ua_keys, ua_default)
         self.priv_var = lbl_combo(5, "Privacy Mode:", PRIVACY_MODES, "Sem cookies (perfil limpo)")
 
-        ttk.Label(form, text="Repetitions (min. 1):").grid(row=6, column=0, sticky="w", pady=5, padx=(0, 10))
+        ttk.Label(form, text="Repetitions (min. 3):").grid(row=6, column=0, sticky="w", pady=5, padx=(0, 10))
         self.rep_var = tk.IntVar(value=3)
         ttk.Spinbox(form, from_=3, to=10, textvariable=self.rep_var, font=("Segoe UI", 10)).grid(row=6, column=1, sticky="ew", pady=5)
 
