@@ -1008,7 +1008,7 @@ def upload_file_to_sheets(app_ctrl, xlsx_path):
 class ScraperApp(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Flight Fare Scraper")
+        self.title("AirPrice Scraper")
         self.geometry("900x800")
         self.minsize(720, 620)
         self.resizable(True, True)
@@ -1064,7 +1064,7 @@ class ScraperApp(tk.Tk):
         self.log_widget.tag_config("neutral", foreground="#BDC3C7")
 
         self.show_frame("StartPage")
-        self.log_ok("System started. Welcome to Flight Fare Scraper!")
+        self.log_ok("System started. Welcome to AirPrice Scraper!")
         self.log_info("Configure the parameters and start a collection or scheduler.")
 
     def _setup_styles(self):
