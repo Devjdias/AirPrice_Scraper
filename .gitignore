@@ -44,8 +44,12 @@ LOGS/
 !data/home.png
 !data/manual.png
 !data/scheduler.png
+!data/hist&expo.png
 !data/settings.png
 !validation/2026-11-18/conferencia_VALID_20261118.xlsx
+!validation/2026-11-18/*.xlsx
+!validation/2026-11-18/*.csv
+!validation/2026-11-18/*.md
 
 # OS/editor
 .DS_Store
